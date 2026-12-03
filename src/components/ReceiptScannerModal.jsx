@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   Camera,
   CheckCircle2,
   Clock,
@@ -11,15 +12,14 @@ import {
   Sparkles,
   Trash2,
   X,
-  AlertTriangle,
 } from 'lucide-react'
 import { useLedger } from '../context/LedgerContext'
 import {
-  SUB_CATEGORIES,
-  SUB_CATEGORY_META,
   formatMoney,
+  getCategoryColor,
   getTodayISO,
 } from '../lib/constants'
+import { translateCategoryName } from '../lib/i18n'
 import {
   analyzeReceiptWithGemini,
   compressImageToBase64,
@@ -29,7 +29,15 @@ import {
 import { findTransactionMatchesForReceipt } from '../lib/reconciliation'
 
 export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
-  const { transactions, members, saveReceiptWithMatch } = useLedger()
+  const {
+    transactions,
+    members,
+    categories,
+    activeExpenseCategories,
+    saveReceiptWithMatch,
+    lang,
+    t,
+  } = useLedger()
 
   const cameraInputRef = useRef(null)
   const galleryInputRef = useRef(null)
@@ -40,11 +48,9 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
 
-  // 内联 Gemini Key 快捷输入（若用户未设置）
   const [geminiKey, setGeminiKey] = useState(getStoredGeminiKey())
   const [showQuickKey, setShowQuickKey] = useState(false)
 
-  // 确认页可编辑状态
   const [storeName, setStoreName] = useState('')
   const [receiptDate, setReceiptDate] = useState(getTodayISO())
   const [totalAmount, setTotalAmount] = useState('0.00')
@@ -70,7 +76,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
     }
   }, [isOpen])
 
-  // 情况二：动态查找匹配的未关联银行流水（金额相等且日期差在 -5 到 +1 天内）
+  // 情况二：动态查找匹配的未关联支出银行流水
   const txMatches = useMemo(() => {
     if (step !== 'confirm') return []
     return findTransactionMatchesForReceipt(
@@ -82,18 +88,14 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
     )
   }, [step, receiptDate, totalAmount, transactions])
 
-  // 当候选匹配变化时，若恰好只有 1 个匹配项，默认自动选中；若有多个，提示手动选择
   useEffect(() => {
     if (step !== 'confirm') return
     if (txMatches.length === 1) {
       setSelectedTxId(txMatches[0].transaction.id)
     } else if (txMatches.length === 0) {
       setSelectedTxId('')
-    } else {
-      // 若之前选中的不在新候选中，清空让用户勾选
-      if (!txMatches.some((m) => m.transaction.id === selectedTxId)) {
-        setSelectedTxId('')
-      }
+    } else if (!txMatches.some((m) => m.transaction.id === selectedTxId)) {
+      setSelectedTxId('')
     }
   }, [step, txMatches])
 
@@ -115,7 +117,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
     const currentKey = getStoredGeminiKey()
     if (!currentKey) {
       setShowQuickKey(true)
-      setError('请先填写你的 Gemini API Key（仅保存在本地浏览器 localStorage）')
+      setError(t('scannerNeedKeyError'))
       return
     }
 
@@ -127,6 +129,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
       const result = await analyzeReceiptWithGemini({
         base64: compressed.base64,
         mimeType: compressed.mimeType,
+        expenseCategories: activeExpenseCategories,
       })
 
       setStoreName(result.store_name)
@@ -137,24 +140,24 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
       setStep('confirm')
     } catch (err) {
       setStep('upload')
-      setError(err.message || '小票识别失败，请重试或改用手动录入')
+      setError(err.message || t('scannerAnalyzeFailedError'))
     }
   }
 
   const startManualReceipt = () => {
     setError('')
     setPreviewUrl('')
-    setStoreName('超市消费')
+    setStoreName('Supermarket')
     setReceiptDate(getTodayISO())
     setTotalAmount('0.00')
     setRawText('')
     setItems([
       {
         tempId: `${Date.now()}_0`,
-        item_name: '手动录入商品',
-        clean_name: '新鲜蔬果',
+        item_name: 'Manual Item',
+        clean_name: 'Groceries',
         price: 0,
-        sub_category: '生鲜食材',
+        sub_category: activeExpenseCategories[0] || '生鲜食材',
       },
     ])
     setStep('confirm')
@@ -176,9 +179,9 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
       {
         tempId: `${Date.now()}_${prev.length}`,
         item_name: '',
-        clean_name: '新商品',
+        clean_name: 'New Item',
         price: 0,
-        sub_category: '其他',
+        sub_category: activeExpenseCategories[0] || '其他',
       },
     ])
   }
@@ -192,15 +195,15 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
   const handleConfirmSave = async () => {
     const parsedTotal = Number(totalAmount)
     if (!storeName.trim()) {
-      setError('请填写商店名称')
+      setError(t('missingStoreNameError'))
       return
     }
     if (!receiptDate) {
-      setError('请选择小票日期')
+      setError(t('missingReceiptDateError'))
       return
     }
     if (!Number.isFinite(parsedTotal) || parsedTotal < 0) {
-      setError('请输入有效的总金额')
+      setError(t('invalidTotalAmountError'))
       return
     }
 
@@ -217,16 +220,17 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
       })
       onClose()
     } catch (err) {
-      setError(err.message || '保存小票失败')
+      setError(err.message || t('saveReceiptFailedError'))
     } finally {
       setSaving(false)
     }
   }
 
+  const defaultMemberLabel = lang === 'en' ? 'Member' : '成员'
+
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 backdrop-blur-sm sm:items-center sm:p-4">
       <div className="flex max-h-[94vh] w-full max-w-lg flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl">
-        {/* 头部 */}
         <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
           <div className="flex items-center gap-2">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
@@ -234,12 +238,14 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
             </div>
             <div>
               <h2 className="text-base font-bold text-slate-900">
-                {step === 'confirm' ? '确认小票识别明细' : 'AI 拍小票记账'}
+                {step === 'confirm'
+                  ? t('confirmReceiptTitle')
+                  : t('scanReceiptTitle')}
               </h2>
               <p className="text-[11px] text-slate-500">
                 {step === 'confirm'
-                  ? '可修改任意商品名、分类与金额，自动匹配银行流水'
-                  : 'Gemini 自动识别商品、翻译缩写并归类'}
+                  ? t('confirmReceiptSubtitle')
+                  : t('scanReceiptSubtitle')}
               </p>
             </div>
           </div>
@@ -252,7 +258,6 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
           </button>
         </div>
 
-        {/* 主体 */}
         <div className="flex-1 overflow-y-auto px-5 py-4">
           {error && (
             <div className="mb-4 rounded-2xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
@@ -267,7 +272,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                   <div className="mb-2 flex items-center justify-between">
                     <span className="flex items-center gap-1.5 text-xs font-semibold text-amber-900">
                       <Key className="h-3.5 w-3.5" />
-                      配置 Gemini API Key（仅存本地）
+                      {t('configureGeminiKeyPrompt')}
                     </span>
                     {onGoToSettings && (
                       <button
@@ -278,7 +283,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                         }}
                         className="text-[11px] font-medium text-amber-800 underline"
                       >
-                        去设置页
+                        {t('goToSettingsLink')}
                       </button>
                     )}
                   </div>
@@ -287,7 +292,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                       type="password"
                       value={geminiKey}
                       onChange={(e) => setGeminiKey(e.target.value)}
-                      placeholder="粘贴 AIza... 开头的 Gemini API Key"
+                      placeholder="AIza..."
                       className="flex-1 rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs focus:border-emerald-500 focus:outline-none"
                     />
                     <button
@@ -295,7 +300,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                       onClick={handleSaveQuickKey}
                       className="rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700"
                     >
-                      保存
+                      {t('saveBtn')}
                     </button>
                   </div>
                 </div>
@@ -326,9 +331,9 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                   <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-600 text-white shadow-sm">
                     <Camera className="h-6 w-6" />
                   </div>
-                  <span className="text-sm font-bold">拍照识别</span>
+                  <span className="text-sm font-bold">{t('takePhotoBtn')}</span>
                   <span className="text-[11px] text-emerald-700/80">
-                    调用手机后置相机
+                    {t('takePhotoHint')}
                   </span>
                 </button>
 
@@ -340,9 +345,9 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                   <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-800 text-white shadow-sm">
                     <ImagePlus className="h-6 w-6" />
                   </div>
-                  <span className="text-sm font-bold">相册上传</span>
+                  <span className="text-sm font-bold">{t('galleryUploadBtn')}</span>
                   <span className="text-[11px] text-slate-500">
-                    选择已有小票照片
+                    {t('galleryUploadHint')}
                   </span>
                 </button>
               </div>
@@ -353,7 +358,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                 className="flex w-full items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
                 <PenLine className="h-4 w-4 text-slate-500" />
-                不拍照，直接手动录入小票明细
+                {t('manualReceiptBtn')}
               </button>
             </div>
           )}
@@ -363,16 +368,16 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
               {previewUrl && (
                 <img
                   src={previewUrl}
-                  alt="正在识别的小票"
+                  alt={t('receiptPreviewAlt')}
                   className="mb-5 h-44 w-auto rounded-2xl border border-slate-200 object-contain shadow-soft"
                 />
               )}
               <Loader2 className="mb-3 h-8 w-8 animate-spin text-emerald-600" />
               <p className="text-sm font-semibold text-slate-900">
-                Gemini 正在解析小票商品与分类...
+                {t('receiptAnalyzingTitle')}
               </p>
               <p className="mt-1 text-xs text-slate-500">
-                自动提取店名、日期、总价并翻译商品缩写
+                {t('receiptAnalyzingSub')}
               </p>
             </div>
           )}
@@ -386,24 +391,26 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                     onClick={() => setShowPreviewImg((v) => !v)}
                     className="text-xs font-medium text-emerald-700 underline"
                   >
-                    {showPreviewImg ? '收起小票原图' : '查看小票原图核对'}
+                    {showPreviewImg
+                      ? t('hideReceiptPhotoBtn')
+                      : t('viewReceiptPhotoBtn')}
                   </button>
                   {showPreviewImg && (
                     <img
                       src={previewUrl}
-                      alt="小票原图"
+                      alt={t('receiptPhotoAlt')}
                       className="mt-2 max-h-60 w-full rounded-2xl border border-slate-200 bg-slate-50 object-contain"
                     />
                   )}
                 </div>
               )}
 
-              {/* 基本信息 */}
               <div className="grid grid-cols-2 gap-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5">
                 <div className="col-span-2">
                   <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                    商店 / 超市名称
+                    {t('storeNameLabel')}
                   </label>
+                  {/* Receipt store name stays in original English */}
                   <input
                     type="text"
                     value={storeName}
@@ -413,7 +420,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                    小票日期
+                    {t('receiptDateLabel')}
                   </label>
                   <input
                     type="date"
@@ -425,14 +432,14 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                 <div>
                   <div className="mb-1 flex items-center justify-between">
                     <label className="text-[11px] font-medium text-slate-600">
-                      小票总金额
+                      {t('receiptTotalLabel')}
                     </label>
                     <button
                       type="button"
                       onClick={syncTotalFromItems}
                       className="text-[10px] font-medium text-emerald-600 hover:underline"
                     >
-                      按明细合计({itemsSum.toFixed(2)})
+                      {t('syncSubtotalPrefix')} ({itemsSum.toFixed(2)})
                     </button>
                   </div>
                   <input
@@ -446,7 +453,6 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                 </div>
               </div>
 
-              {/* 情况二：双向自动对账匹配结果 */}
               {txMatches.length === 1 && (
                 <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-3.5">
                   <div className="flex items-start justify-between gap-2">
@@ -454,15 +460,15 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                       <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
                       <div>
                         <p className="text-xs font-bold text-emerald-900">
-                          命中 1 笔待匹配银行流水（保存后自动对账 ✓）
+                          {t('singleTxMatchFound')}
                         </p>
                         <p className="mt-0.5 text-xs text-emerald-800">
                           {txMatches[0].transaction.merchant} ·{' '}
                           {txMatches[0].transaction.post_date} ·{' '}
-                          {formatMoney(txMatches[0].transaction.amount)}（
+                          {formatMoney(txMatches[0].transaction.amount)} (
                           {memberMap.get(txMatches[0].transaction.user_id) ||
-                            '成员'}
-                          ）
+                            defaultMemberLabel}
+                          )
                         </p>
                       </div>
                     </div>
@@ -479,7 +485,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                         }
                         className="h-4 w-4 rounded border-emerald-300 text-emerald-600"
                       />
-                      关联
+                      {t('linkBtn')}
                     </label>
                   </div>
                 </div>
@@ -489,7 +495,8 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                 <div className="rounded-2xl border border-amber-200 bg-amber-50 p-3.5">
                   <div className="mb-2 flex items-center gap-1.5 text-xs font-bold text-amber-900">
                     <AlertTriangle className="h-4 w-4 text-amber-600" />
-                    发现 {txMatches.length} 笔同金额疑似银行流水，请勾选关联：
+                    {t('multiTxMatchPrefix')} {txMatches.length}{' '}
+                    {t('multiTxMatchSuffix')}
                   </div>
                   <div className="space-y-1.5">
                     {txMatches.map(({ transaction, dayDiff }) => (
@@ -513,9 +520,14 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                               {transaction.merchant}
                             </div>
                             <div className="text-[11px] text-slate-500">
-                              入账 {transaction.post_date} · 付款人：
-                              {memberMap.get(transaction.user_id) || '成员'} ·
-                              相差 {dayDiff} 天
+                              {t('postedDateLabel')} {transaction.post_date} ·{' '}
+                              {t('paidBy')}
+                              {memberMap.get(transaction.user_id) ||
+                                defaultMemberLabel}{' '}
+                              ·{' '}
+                              {lang === 'en'
+                                ? `${dayDiff}d diff`
+                                : `相差 ${dayDiff} 天`}
                             </div>
                           </div>
                         </div>
@@ -531,7 +543,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                         checked={selectedTxId === ''}
                         onChange={() => setSelectedTxId('')}
                       />
-                      暂不关联（存为「待银行对账」）
+                      {t('skipLinkPendingBank')}
                     </label>
                   </div>
                 </div>
@@ -540,17 +552,14 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
               {txMatches.length === 0 && (
                 <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
                   <Clock className="h-4 w-4 shrink-0 text-amber-500" />
-                  <span>
-                    暂未找到匹配的银行流水，保存后将标记为「待对账」，导入账单时自动核销。
-                  </span>
+                  <span>{t('noTxMatchHint')}</span>
                 </div>
               )}
 
-              {/* 商品明细列表 */}
               <div>
                 <div className="mb-2 flex items-center justify-between">
                   <h3 className="text-xs font-bold text-slate-700">
-                    商品明细（共 {items.length} 项）
+                    {t('lineItemsHeading')} ({items.length} {t('itemUnit')})
                   </h3>
                   <button
                     type="button"
@@ -558,15 +567,16 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                     className="inline-flex items-center gap-1 rounded-xl bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-200"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    添加商品
+                    {t('addItemBtn')}
                   </button>
                 </div>
 
                 <div className="space-y-2.5">
                   {items.map((item) => {
-                    const meta =
-                      SUB_CATEGORY_META[item.sub_category] ||
-                      SUB_CATEGORY_META.其他
+                    const dotColor = getCategoryColor(
+                      item.sub_category,
+                      categories
+                    )
                     return (
                       <div
                         key={item.tempId}
@@ -574,6 +584,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                       >
                         <div className="mb-2 flex items-start justify-between gap-2">
                           <div className="flex-1">
+                            {/* Line item description stays in original English */}
                             <input
                               type="text"
                               value={item.clean_name}
@@ -582,13 +593,13 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                                   clean_name: e.target.value,
                                 })
                               }
-                              placeholder="中文商品名称"
+                              placeholder={t('itemNamePlaceholder')}
                               className="w-full rounded-lg border border-transparent bg-slate-50 px-2.5 py-1.5 text-sm font-semibold text-slate-900 focus:border-emerald-500 focus:bg-white focus:outline-none"
                             />
                             {item.item_name &&
                               item.item_name !== item.clean_name && (
                                 <p className="mt-0.5 px-2.5 text-[11px] text-slate-400">
-                                  小票原文：{item.item_name}
+                                  {t('rawReceiptItemPrefix')}: {item.item_name}
                                 </p>
                               )}
                           </div>
@@ -602,6 +613,10 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                         </div>
 
                         <div className="flex items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: dotColor }}
+                          />
                           <select
                             value={item.sub_category}
                             onChange={(e) =>
@@ -609,17 +624,29 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
                                 sub_category: e.target.value,
                               })
                             }
-                            className={`rounded-xl border px-2.5 py-1.5 text-xs font-medium focus:outline-none ${meta.bgClass}`}
+                            className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:outline-none"
                           >
-                            {SUB_CATEGORIES.map((cat) => (
+                            {!activeExpenseCategories.includes(
+                              item.sub_category
+                            ) && (
+                              <option value={item.sub_category}>
+                                {translateCategoryName(
+                                  item.sub_category,
+                                  lang
+                                )}
+                              </option>
+                            )}
+                            {activeExpenseCategories.map((cat) => (
                               <option key={cat} value={cat}>
-                                {cat}
+                                {translateCategoryName(cat, lang)}
                               </option>
                             ))}
                           </select>
 
                           <div className="ml-auto flex items-center gap-1">
-                            <span className="text-xs text-slate-400">金额</span>
+                            <span className="text-xs text-slate-400">
+                              {t('amountShortLabel')}
+                            </span>
                             <input
                               type="number"
                               step="0.01"
@@ -642,7 +669,6 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
           )}
         </div>
 
-        {/* 底部操作栏 */}
         {step === 'confirm' && (
           <div className="flex items-center gap-3 border-t border-slate-100 bg-white px-5 py-3.5 safe-bottom">
             <button
@@ -650,7 +676,7 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
               onClick={() => setStep('upload')}
               className="rounded-2xl border border-slate-200 px-4 py-3 text-xs font-semibold text-slate-600 hover:bg-slate-50"
             >
-              重拍/返回
+              {t('retakeOrBackBtn')}
             </button>
             <button
               type="button"
@@ -659,10 +685,10 @@ export function ReceiptScannerModal({ isOpen, onClose, onGoToSettings }) {
               className="flex-1 rounded-2xl bg-emerald-600 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50"
             >
               {saving
-                ? '正在保存...'
+                ? t('savingBtn')
                 : selectedTxId
-                ? '确认保存并完成对账 ✓'
-                : '确认保存小票'}
+                ? t('confirmSaveAndReconcileBtn')
+                : t('confirmSaveReceiptBtn')}
             </button>
           </div>
         )}

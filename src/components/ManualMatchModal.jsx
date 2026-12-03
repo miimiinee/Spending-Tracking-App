@@ -14,6 +14,8 @@ export function ManualMatchModal({ entry, onClose }) {
     transactions,
     members,
     linkReceiptAndTransaction,
+    lang,
+    t,
   } = useLedger()
 
   const [showAllUnmatched, setShowAllUnmatched] = useState(false)
@@ -28,6 +30,8 @@ export function ManualMatchModal({ entry, onClose }) {
   const candidates = useMemo(() => {
     if (!entry) return []
 
+    const defaultMemberLabel = lang === 'en' ? 'Member' : '成员'
+
     if (entry.kind === 'receipt' && entry.receipt) {
       const strict = findTransactionMatchesForReceipt(entry.receipt, transactions)
       if (!showAllUnmatched) {
@@ -36,23 +40,31 @@ export function ManualMatchModal({ entry, onClose }) {
           title: m.transaction.merchant,
           date: m.transaction.post_date,
           amount: m.transaction.amount,
-          userName: memberMap.get(m.transaction.user_id) || '成员',
+          userName: memberMap.get(m.transaction.user_id) || defaultMemberLabel,
           isRecommended: true,
-          hint: `金额一致 · 相差 ${m.dayDiff} 天`,
+          hint:
+            lang === 'en'
+              ? `Exact amount · ${m.dayDiff}d diff`
+              : `金额一致 · 相差 ${m.dayDiff} 天`,
         }))
       }
       return transactions
-        .filter((tx) => !tx.receipt_id && !tx.is_internal_transfer)
+        .filter(
+          (tx) =>
+            !tx.receipt_id &&
+            !tx.is_internal_transfer &&
+            (!tx.tx_type || tx.tx_type === 'expense')
+        )
         .map((tx) => ({
           id: tx.id,
           title: tx.merchant,
           date: tx.post_date,
           amount: tx.amount,
-          userName: memberMap.get(tx.user_id) || '成员',
+          userName: memberMap.get(tx.user_id) || defaultMemberLabel,
           isRecommended: amountsMatch(tx.amount, entry.receipt.total_amount),
           hint: amountsMatch(tx.amount, entry.receipt.total_amount)
-            ? '金额完全一致'
-            : '金额存在差异',
+            ? t('amountExactMatch')
+            : t('amountDiffers'),
         }))
     }
 
@@ -64,9 +76,12 @@ export function ManualMatchModal({ entry, onClose }) {
           title: m.receipt.store_name,
           date: m.receipt.receipt_date,
           amount: m.receipt.total_amount,
-          userName: memberMap.get(m.receipt.user_id) || '成员',
+          userName: memberMap.get(m.receipt.user_id) || defaultMemberLabel,
           isRecommended: true,
-          hint: `金额一致 · 相差 ${m.dayDiff} 天`,
+          hint:
+            lang === 'en'
+              ? `Exact amount · ${m.dayDiff}d diff`
+              : `金额一致 · 相差 ${m.dayDiff} 天`,
         }))
       }
       return receipts
@@ -76,16 +91,16 @@ export function ManualMatchModal({ entry, onClose }) {
           title: r.store_name,
           date: r.receipt_date,
           amount: r.total_amount,
-          userName: memberMap.get(r.user_id) || '成员',
+          userName: memberMap.get(r.user_id) || defaultMemberLabel,
           isRecommended: amountsMatch(r.total_amount, entry.transaction.amount),
           hint: amountsMatch(r.total_amount, entry.transaction.amount)
-            ? '金额完全一致'
-            : '金额存在差异',
+            ? t('amountExactMatch')
+            : t('amountDiffers'),
         }))
     }
 
     return []
-  }, [entry, receipts, transactions, showAllUnmatched, memberMap])
+  }, [entry, receipts, transactions, showAllUnmatched, memberMap, lang, t])
 
   if (!entry) return null
 
@@ -100,7 +115,7 @@ export function ManualMatchModal({ entry, onClose }) {
       }
       onClose()
     } catch (err) {
-      setError(err.message || '关联失败')
+      setError(err.message || t('linkFailedError'))
     } finally {
       setLinkingId('')
     }
@@ -115,8 +130,8 @@ export function ManualMatchModal({ entry, onClose }) {
             <div>
               <h3 className="text-sm font-bold text-slate-900">
                 {entry.kind === 'receipt'
-                  ? '为小票匹配银行流水'
-                  : '为银行流水匹配小票'}
+                  ? t('matchTxForReceiptTitle')
+                  : t('matchReceiptForTxTitle')}
               </h3>
               <p className="text-[11px] text-slate-500">
                 {entry.title} · {entry.date} · {formatMoney(entry.amount)}
@@ -141,22 +156,26 @@ export function ManualMatchModal({ entry, onClose }) {
 
           <div className="mb-3 flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-600">
-              {showAllUnmatched ? '全部未关联记录' : '规则匹配候选（同金额±5天）'}
+              {showAllUnmatched
+                ? t('allUnlinkedCandidates')
+                : t('ruleMatchedCandidates')}
             </span>
             <button
               type="button"
               onClick={() => setShowAllUnmatched((v) => !v)}
               className="text-xs font-semibold text-emerald-600 underline"
             >
-              {showAllUnmatched ? '仅看规则匹配' : '显示全部未关联'}
+              {showAllUnmatched
+                ? t('showRuleMatchedOnly')
+                : t('showAllUnlinked')}
             </button>
           </div>
 
           {candidates.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500">
               {showAllUnmatched
-                ? '暂无可用的未关联记录'
-                : '暂未找到符合“同金额且日期差5天内”的候选记录，可点击右上角查看全部未关联记录。'}
+                ? t('noUnlinkedRecords')
+                : t('noRuleMatchedCandidates')}
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -170,6 +189,7 @@ export function ManualMatchModal({ entry, onClose }) {
                   }`}
                 >
                   <div className="min-w-0 flex-1">
+                    {/* Merchant / store name stays in original English */}
                     <div className="truncate text-sm font-semibold text-slate-900">
                       {c.title}
                     </div>
@@ -188,7 +208,7 @@ export function ManualMatchModal({ entry, onClose }) {
                       className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" />
-                      {linkingId === c.id ? '...' : '关联'}
+                      {linkingId === c.id ? '...' : t('linkBtn')}
                     </button>
                   </div>
                 </div>

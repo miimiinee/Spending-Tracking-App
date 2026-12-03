@@ -1,27 +1,50 @@
 import React, { useMemo, useRef, useState } from 'react'
 import {
-  AlertTriangle,
-  ArrowLeftRight,
   CheckCircle2,
   FileSpreadsheet,
+  FileText,
+  Key,
+  Loader2,
   Upload,
   X,
 } from 'lucide-react'
 import { useLedger } from '../context/LedgerContext'
 import { formatMoney } from '../lib/constants'
+import { translateCategoryName } from '../lib/i18n'
 import {
   buildSampleCsvContent,
   detectCsvColumns,
   normalizeCsvRows,
   parseCSVMatrix,
+  parseExcelBufferToMatrix,
 } from '../lib/csvParser'
+import {
+  analyzePdfStatementWithGemini,
+  fileToBase64,
+  getStoredGeminiKey,
+  setStoredGeminiKey,
+} from '../lib/gemini'
 import { findReceiptMatchesForTransaction } from '../lib/reconciliation'
 
 export function CsvImportModal({ isOpen, onClose }) {
-  const { receipts, members, importBankTransactions } = useLedger()
+  const {
+    receipts,
+    members,
+    activeExpenseCategories,
+    activeIncomeCategories,
+    importBankTransactions,
+    lang,
+    t,
+  } = useLedger()
   const fileInputRef = useRef(null)
 
+  const [sourceKind, setSourceKind] = useState('') // '' | 'csv' | 'excel' | 'pdf'
+  const [fileName, setFileName] = useState('')
   const [rawMatrix, setRawMatrix] = useState([])
+  const [excelBuffer, setExcelBuffer] = useState(null)
+  const [sheetNames, setSheetNames] = useState([])
+  const [activeSheet, setActiveSheet] = useState('')
+
   const [hasHeader, setHasHeader] = useState(true)
   const [negativeIsExpense, setNegativeIsExpense] = useState(true)
   const [mapping, setMapping] = useState({
@@ -32,7 +55,13 @@ export function CsvImportModal({ isOpen, onClose }) {
     creditCol: -1,
     categoryCol: -1,
   })
-  // 按 rowIndex 存储用户的手动调整：{ selected, is_internal_transfer, matchedReceiptIdOverride }
+
+  const [pdfRows, setPdfRows] = useState([])
+  const [pdfParsing, setPdfParsing] = useState(false)
+  const [geminiKey, setGeminiKey] = useState(getStoredGeminiKey())
+  const [showQuickKey, setShowQuickKey] = useState(false)
+
+  // 按 rowIndex 存储用户的手动调整：{ selected, tx_type, category, matchedReceiptIdOverride }
   const [rowOverrides, setRowOverrides] = useState({})
   const [importing, setImporting] = useState(false)
   const [error, setError] = useState('')
@@ -41,16 +70,14 @@ export function CsvImportModal({ isOpen, onClose }) {
     () => members.map((m) => m.display_name).filter(Boolean),
     [members]
   )
-  const memberMap = useMemo(
-    () => new Map(members.map((m) => [m.id, m.display_name])),
-    [members]
-  )
 
   const headers = useMemo(() => {
     if (rawMatrix.length === 0) return []
     if (hasHeader) return rawMatrix[0]
-    return rawMatrix[0].map((_, idx) => `列 ${idx + 1}`)
-  }, [rawMatrix, hasHeader])
+    return rawMatrix[0].map((_, idx) =>
+      lang === 'en' ? `Col ${idx + 1}` : `列 ${idx + 1}`
+    )
+  }, [rawMatrix, hasHeader, lang])
 
   const dataRows = useMemo(() => {
     if (rawMatrix.length === 0) return []
@@ -58,24 +85,34 @@ export function CsvImportModal({ isOpen, onClose }) {
   }, [rawMatrix, hasHeader])
 
   const baseParsedRows = useMemo(() => {
+    if (sourceKind === 'pdf') return pdfRows
     if (dataRows.length === 0) return []
     return normalizeCsvRows(dataRows, mapping, {
       negativeIsExpense,
-      includeCredits: false,
+      includeCredits: true,
       memberNames,
+      defaultExpenseCategory: activeExpenseCategories[0] || '其他',
+      defaultIncomeCategory: activeIncomeCategories[0] || '其他收入',
     })
-  }, [dataRows, mapping, negativeIsExpense, memberNames])
+  }, [
+    sourceKind,
+    pdfRows,
+    dataRows,
+    mapping,
+    negativeIsExpense,
+    memberNames,
+    activeExpenseCategories,
+    activeIncomeCategories,
+  ])
 
-  // 计算每行的最终状态及“情况一”小票匹配结果（防止多条同金额银行流水重复占用同一张小票）
   const previewRows = useMemo(() => {
     const claimedIds = new Set()
 
-    // 先收集用户显式指定的绑定
     for (const row of baseParsedRows) {
       const ov = rowOverrides[row.rowIndex]
-      const isTransfer = ov?.is_internal_transfer ?? row.is_internal_transfer
+      const txType = ov?.tx_type ?? row.tx_type ?? 'expense'
       const selected = ov?.selected ?? row.selected
-      if (selected && !isTransfer && ov?.matchedReceiptIdOverride) {
+      if (selected && txType === 'expense' && ov?.matchedReceiptIdOverride) {
         claimedIds.add(ov.matchedReceiptIdOverride)
       }
     }
@@ -83,21 +120,30 @@ export function CsvImportModal({ isOpen, onClose }) {
     return baseParsedRows.map((row) => {
       const ov = rowOverrides[row.rowIndex] || {}
       const selected = ov.selected ?? row.selected
-      const is_internal_transfer =
-        ov.is_internal_transfer ?? row.is_internal_transfer
+      const tx_type = ov.tx_type ?? row.tx_type ?? 'expense'
+      const is_internal_transfer = tx_type === 'transfer'
+      const category =
+        ov.category ??
+        (tx_type === 'transfer'
+          ? '内部转账'
+          : row.category ||
+            (tx_type === 'income'
+              ? activeIncomeCategories[0] || '其他收入'
+              : activeExpenseCategories[0] || '其他'))
 
-      if (is_internal_transfer) {
+      if (tx_type !== 'expense') {
         return {
           ...row,
           selected,
-          is_internal_transfer: true,
+          tx_type,
+          category,
+          is_internal_transfer,
           candidates: [],
           matchedReceiptId: '',
         }
       }
 
       const explicitId = ov.matchedReceiptIdOverride
-      // 搜索候选小票时，排除已被其他行占用的小票（当前行已选的除外）
       const excludeForThisRow = new Set(claimedIds)
       if (explicitId) excludeForThisRow.delete(explicitId)
 
@@ -105,6 +151,7 @@ export function CsvImportModal({ isOpen, onClose }) {
         {
           post_date: row.post_date,
           amount: row.amount,
+          tx_type: 'expense',
           is_internal_transfer: false,
         },
         receipts,
@@ -122,42 +169,149 @@ export function CsvImportModal({ isOpen, onClose }) {
       return {
         ...row,
         selected,
+        tx_type: 'expense',
+        category,
         is_internal_transfer: false,
         candidates,
         matchedReceiptId,
       }
     })
-  }, [baseParsedRows, rowOverrides, receipts])
+  }, [
+    baseParsedRows,
+    rowOverrides,
+    receipts,
+    activeExpenseCategories,
+    activeIncomeCategories,
+  ])
 
   if (!isOpen) return null
 
-  const loadCsvText = (text) => {
+  const resetAll = () => {
+    setSourceKind('')
+    setFileName('')
+    setRawMatrix([])
+    setExcelBuffer(null)
+    setSheetNames([])
+    setActiveSheet('')
+    setPdfRows([])
+    setRowOverrides({})
     setError('')
-    const matrix = parseCSVMatrix(text)
-    if (matrix.length < 2) {
-      setError('CSV 内容为空或不足两行，请检查文件格式')
+  }
+
+  const loadMatrix = (matrix, kind, name) => {
+    if (!matrix || matrix.length < 2) {
+      setError(t('importEmptyTableError'))
       return
     }
     const detected = detectCsvColumns(matrix[0])
+    setSourceKind(kind)
+    setFileName(name)
     setRawMatrix(matrix)
+    setPdfRows([])
     setHasHeader(true)
     setMapping(detected)
     setRowOverrides({})
   }
 
-  const handleFileChange = (e) => {
+  const handleFileChange = async (e) => {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
-    const reader = new FileReader()
-    reader.onload = () => loadCsvText(String(reader.result || ''))
-    reader.onerror = () => setError('读取 CSV 文件失败')
-    reader.readAsText(file, 'utf-8')
+
+    setError('')
+    const lowerName = file.name.toLowerCase()
+
+    if (lowerName.endsWith('.csv') || file.type === 'text/csv') {
+      const reader = new FileReader()
+      reader.onload = () =>
+        loadMatrix(
+          parseCSVMatrix(String(reader.result || '')),
+          'csv',
+          file.name
+        )
+      reader.onerror = () => setError(t('importReadCsvError'))
+      reader.readAsText(file, 'utf-8')
+      return
+    }
+
+    if (lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls')) {
+      try {
+        const buffer = await file.arrayBuffer()
+        const parsed = parseExcelBufferToMatrix(buffer)
+        setExcelBuffer(buffer)
+        setSheetNames(parsed.sheetNames)
+        setActiveSheet(parsed.activeSheet)
+        loadMatrix(parsed.matrix, 'excel', file.name)
+      } catch (err) {
+        setError(err.message || t('importParseExcelError'))
+      }
+      return
+    }
+
+    if (lowerName.endsWith('.pdf') || file.type === 'application/pdf') {
+      const key = getStoredGeminiKey()
+      if (!key) {
+        setShowQuickKey(true)
+        setError(t('importNeedGeminiKeyError'))
+        return
+      }
+      try {
+        setPdfParsing(true)
+        setSourceKind('pdf')
+        setFileName(file.name)
+        setRawMatrix([])
+        setRowOverrides({})
+        const { base64 } = await fileToBase64(file)
+        const extracted = await analyzePdfStatementWithGemini({
+          base64,
+          mimeType: 'application/pdf',
+          memberNames,
+          expenseCategories: activeExpenseCategories,
+          incomeCategories: activeIncomeCategories,
+        })
+        if (extracted.length === 0) {
+          setError(t('importPdfEmptyError'))
+          setSourceKind('')
+        } else {
+          setPdfRows(extracted)
+        }
+      } catch (err) {
+        setSourceKind('')
+        setError(err.message || t('importPdfFailedError'))
+      } finally {
+        setPdfParsing(false)
+      }
+      return
+    }
+
+    setError(t('importUnsupportedFormatError'))
+  }
+
+  const handleSheetChange = (sheetName) => {
+    if (!excelBuffer) return
+    try {
+      const parsed = parseExcelBufferToMatrix(excelBuffer, sheetName)
+      setActiveSheet(parsed.activeSheet)
+      loadMatrix(parsed.matrix, 'excel', fileName)
+    } catch (err) {
+      setError(err.message || t('importSwitchSheetError'))
+    }
   }
 
   const handleLoadSample = () => {
-    const partner = memberNames[1] || memberNames[0] || '另一半'
-    loadCsvText(buildSampleCsvContent(partner))
+    const partner = memberNames[1] || memberNames[0] || 'Partner'
+    loadMatrix(
+      parseCSVMatrix(buildSampleCsvContent(partner)),
+      'csv',
+      'Sample Bank Statement.csv'
+    )
+  }
+
+  const handleSaveQuickKey = () => {
+    if (!geminiKey.trim()) return
+    setStoredGeminiKey(geminiKey)
+    setShowQuickKey(false)
+    setError('')
   }
 
   const updateRowOverride = (rowIndex, patch) => {
@@ -171,15 +325,25 @@ export function CsvImportModal({ isOpen, onClose }) {
     (acc, r) => {
       if (!r.selected) return acc
       acc.selectedCount += 1
-      if (r.is_internal_transfer) {
+      if (r.tx_type === 'transfer') {
         acc.transferCount += 1
+      } else if (r.tx_type === 'income') {
+        acc.incomeCount += 1
+        acc.incomeTotal += r.amount
       } else {
         acc.spendTotal += r.amount
         if (r.matchedReceiptId) acc.autoMatched += 1
       }
       return acc
     },
-    { selectedCount: 0, transferCount: 0, autoMatched: 0, spendTotal: 0 }
+    {
+      selectedCount: 0,
+      transferCount: 0,
+      incomeCount: 0,
+      incomeTotal: 0,
+      autoMatched: 0,
+      spendTotal: 0,
+    }
   )
 
   const handleConfirmImport = async () => {
@@ -187,20 +351,21 @@ export function CsvImportModal({ isOpen, onClose }) {
     setImporting(true)
     try {
       await importBankTransactions(previewRows)
-      setRawMatrix([])
-      setRowOverrides({})
+      resetAll()
       onClose()
     } catch (err) {
-      setError(err.message || '导入银行流水失败')
+      setError(err.message || t('importFailedError'))
     } finally {
       setImporting(false)
     }
   }
 
+  const hasPreview = sourceKind !== '' && !pdfParsing
+
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 backdrop-blur-sm sm:items-center sm:p-4">
       <div className="flex max-h-[94vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl">
-        {/* 顶部 */}
+        {/* 头部 */}
         <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-100 text-blue-700">
@@ -208,10 +373,10 @@ export function CsvImportModal({ isOpen, onClose }) {
             </div>
             <div>
               <h2 className="text-base font-bold text-slate-900">
-                导入银行流水 (CSV) 与自动对账
+                {t('importModalTitle')}
               </h2>
               <p className="text-[11px] text-slate-500">
-                自动匹配 -1~+5 天内同金额未对账小票，支持一键标记内部转账
+                {t('importModalSubtitle')}
               </p>
             </div>
           </div>
@@ -224,7 +389,7 @@ export function CsvImportModal({ isOpen, onClose }) {
           </button>
         </div>
 
-        {/* 内容区 */}
+        {/* 主体 */}
         <div className="flex-1 overflow-y-auto px-5 py-4">
           {error && (
             <div className="mb-4 rounded-2xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
@@ -232,16 +397,53 @@ export function CsvImportModal({ isOpen, onClose }) {
             </div>
           )}
 
+          {showQuickKey && (
+            <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 p-3.5">
+              <div className="mb-2 flex items-center gap-1.5 text-xs font-bold text-amber-900">
+                <Key className="h-3.5 w-3.5" />
+                {t('quickGeminiKeyPrompt')}
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  value={geminiKey}
+                  onChange={(e) => setGeminiKey(e.target.value)}
+                  placeholder="AIza..."
+                  className="flex-1 rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveQuickKey}
+                  className="rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-bold text-white"
+                >
+                  {t('saveBtn')}
+                </button>
+              </div>
+            </div>
+          )}
+
           <input
             ref={fileInputRef}
             type="file"
-            accept=".csv,text/csv"
+            accept=".csv,.xlsx,.xls,.pdf,text/csv,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
             onChange={handleFileChange}
             className="hidden"
           />
 
-          {rawMatrix.length === 0 ? (
-            <div className="space-y-4 py-4">
+          {pdfParsing && (
+            <div className="flex flex-col items-center py-14 text-center">
+              <Loader2 className="mb-3 h-8 w-8 animate-spin text-blue-600" />
+              <p className="text-sm font-bold text-slate-900">
+                {t('pdfParsingTitle')}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                {t('pdfParsingSub')}
+              </p>
+            </div>
+          )}
+
+          {!hasPreview && !pdfParsing && (
+            <div className="space-y-4 py-3">
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
@@ -250,172 +452,264 @@ export function CsvImportModal({ isOpen, onClose }) {
                 <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-600 text-white shadow-sm">
                   <Upload className="h-6 w-6" />
                 </div>
-                <span className="text-sm font-bold">选择银行对账单 CSV 文件</span>
+                <span className="text-sm font-bold">
+                  {t('uploadStatementBtn')}
+                </span>
                 <span className="text-xs text-blue-700/80">
-                  支持招商/工行/Chase/ANZ/Amex 等标准 CSV 格式
+                  {t('uploadStatementHint')}
                 </span>
               </button>
+
+              <div className="grid grid-cols-3 gap-2 text-center text-[11px] text-slate-600">
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-2.5">
+                  <div className="font-bold text-slate-800">CSV</div>
+                  <div>{t('formatCsvDesc')}</div>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-2.5">
+                  <div className="font-bold text-slate-800">Excel</div>
+                  <div>{t('formatExcelDesc')}</div>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-2.5">
+                  <div className="font-bold text-slate-800">PDF</div>
+                  <div>{t('formatPdfDesc')}</div>
+                </div>
+              </div>
 
               <button
                 type="button"
                 onClick={handleLoadSample}
-                className="w-full rounded-2xl border border-slate-200 bg-slate-50 py-3 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                className="w-full rounded-2xl border border-slate-200 bg-white py-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
-                载入示例银行流水（体验防重对账与内部转账）
+                {t('loadSampleStatementBtn')}
               </button>
             </div>
-          ) : (
+          )}
+
+          {hasPreview && (
             <div className="space-y-4">
-              {/* 列映射设置 */}
+              {/* 文件信息与表头/列映射（CSV / Excel） */}
               <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3.5">
-                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-slate-700">
-                    字段列映射
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                    <FileText className="h-4 w-4 text-blue-600" />
+                    <span className="max-w-[220px] truncate">{fileName}</span>
+                    <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] uppercase text-blue-700">
+                      {sourceKind}
+                    </span>
+                  </div>
                   <div className="flex items-center gap-3 text-[11px] text-slate-600">
-                    <label className="flex items-center gap-1">
-                      <input
-                        type="checkbox"
-                        checked={hasHeader}
-                        onChange={(e) => setHasHeader(e.target.checked)}
-                      />
-                      首行为表头
-                    </label>
-                    <label className="flex items-center gap-1">
-                      <input
-                        type="checkbox"
-                        checked={negativeIsExpense}
-                        onChange={(e) => setNegativeIsExpense(e.target.checked)}
-                      />
-                      负数为支出
-                    </label>
+                    {sourceKind !== 'pdf' && (
+                      <>
+                        <label className="flex items-center gap-1">
+                          <input
+                            type="checkbox"
+                            checked={hasHeader}
+                            onChange={(e) => setHasHeader(e.target.checked)}
+                          />
+                          {t('firstRowHeaderLabel')}
+                        </label>
+                        <label className="flex items-center gap-1">
+                          <input
+                            type="checkbox"
+                            checked={negativeIsExpense}
+                            onChange={(e) =>
+                              setNegativeIsExpense(e.target.checked)
+                            }
+                          />
+                          {t('negativeIsExpenseLabel')}
+                        </label>
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
                       className="font-semibold text-blue-600 underline"
                     >
-                      重选文件
+                      {t('changeFileBtn')}
                     </button>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  <div>
-                    <label className="mb-0.5 block text-[10px] text-slate-500">
-                      入账日期列
-                    </label>
+                {sourceKind === 'excel' && sheetNames.length > 1 && (
+                  <div className="mt-2.5 flex items-center gap-2">
+                    <span className="text-[11px] text-slate-500">
+                      {t('sheetLabel')}
+                    </span>
                     <select
-                      value={mapping.dateCol}
-                      onChange={(e) =>
-                        setMapping((m) => ({
-                          ...m,
-                          dateCol: Number(e.target.value),
-                        }))
-                      }
-                      className="w-full rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                      value={activeSheet}
+                      onChange={(e) => handleSheetChange(e.target.value)}
+                      className="rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold"
                     >
-                      {headers.map((h, i) => (
-                        <option key={i} value={i}>
-                          {h || `列 ${i + 1}`}
+                      {sheetNames.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
                         </option>
                       ))}
                     </select>
                   </div>
-                  <div>
-                    <label className="mb-0.5 block text-[10px] text-slate-500">
-                      商户/摘要列
-                    </label>
-                    <select
-                      value={mapping.merchantCol}
-                      onChange={(e) =>
-                        setMapping((m) => ({
-                          ...m,
-                          merchantCol: Number(e.target.value),
-                        }))
-                      }
-                      className="w-full rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-xs"
-                    >
-                      {headers.map((h, i) => (
-                        <option key={i} value={i}>
-                          {h || `列 ${i + 1}`}
-                        </option>
-                      ))}
-                    </select>
+                )}
+
+                {sourceKind !== 'pdf' && headers.length > 0 && (
+                  <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-5">
+                    <div>
+                      <label className="mb-0.5 block text-[10px] text-slate-500">
+                        {t('colDate')}
+                      </label>
+                      <select
+                        value={mapping.dateCol}
+                        onChange={(e) =>
+                          setMapping((m) => ({
+                            ...m,
+                            dateCol: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                      >
+                        {headers.map((h, i) => (
+                          <option key={i} value={i}>
+                            {h ||
+                              (lang === 'en' ? `Col ${i + 1}` : `列 ${i + 1}`)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-0.5 block text-[10px] text-slate-500">
+                        {t('colMerchant')}
+                      </label>
+                      <select
+                        value={mapping.merchantCol}
+                        onChange={(e) =>
+                          setMapping((m) => ({
+                            ...m,
+                            merchantCol: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                      >
+                        {headers.map((h, i) => (
+                          <option key={i} value={i}>
+                            {h ||
+                              (lang === 'en' ? `Col ${i + 1}` : `列 ${i + 1}`)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-0.5 block text-[10px] text-slate-500">
+                        {t('colAmount')}
+                      </label>
+                      <select
+                        value={mapping.amountCol}
+                        onChange={(e) =>
+                          setMapping((m) => ({
+                            ...m,
+                            amountCol: Number(e.target.value),
+                            debitCol: -1,
+                            creditCol: -1,
+                          }))
+                        }
+                        className="w-full rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                      >
+                        <option value={-1}>{t('noSingleAmountCol')}</option>
+                        {headers.map((h, i) => (
+                          <option key={i} value={i}>
+                            {h ||
+                              (lang === 'en' ? `Col ${i + 1}` : `列 ${i + 1}`)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-0.5 block text-[10px] text-slate-500">
+                        {t('colDebit')}
+                      </label>
+                      <select
+                        value={mapping.debitCol}
+                        onChange={(e) =>
+                          setMapping((m) => ({
+                            ...m,
+                            debitCol: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                      >
+                        <option value={-1}>{t('noneOption')}</option>
+                        {headers.map((h, i) => (
+                          <option key={i} value={i}>
+                            {h ||
+                              (lang === 'en' ? `Col ${i + 1}` : `列 ${i + 1}`)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-0.5 block text-[10px] text-slate-500">
+                        {t('colCredit')}
+                      </label>
+                      <select
+                        value={mapping.creditCol}
+                        onChange={(e) =>
+                          setMapping((m) => ({
+                            ...m,
+                            creditCol: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                      >
+                        <option value={-1}>{t('noneOption')}</option>
+                        {headers.map((h, i) => (
+                          <option key={i} value={i}>
+                            {h ||
+                              (lang === 'en' ? `Col ${i + 1}` : `列 ${i + 1}`)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
-                  <div>
-                    <label className="mb-0.5 block text-[10px] text-slate-500">
-                      金额列（单列）
-                    </label>
-                    <select
-                      value={mapping.amountCol}
-                      onChange={(e) =>
-                        setMapping((m) => ({
-                          ...m,
-                          amountCol: Number(e.target.value),
-                          debitCol: -1,
-                        }))
-                      }
-                      className="w-full rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-xs"
-                    >
-                      <option value={-1}>不使用单列</option>
-                      {headers.map((h, i) => (
-                        <option key={i} value={i}>
-                          {h || `列 ${i + 1}`}
-                        </option>
-                      ))}
-                    </select>
+                )}
+              </div>
+
+              {/* 导入摘要 */}
+              <div className="grid grid-cols-4 gap-2 text-center">
+                <div className="rounded-2xl border border-slate-200 bg-white p-2">
+                  <div className="text-[10px] text-slate-500">
+                    {t('summarySelected')}
                   </div>
-                  <div>
-                    <label className="mb-0.5 block text-[10px] text-slate-500">
-                      支出列（可选）
-                    </label>
-                    <select
-                      value={mapping.debitCol}
-                      onChange={(e) =>
-                        setMapping((m) => ({
-                          ...m,
-                          debitCol: Number(e.target.value),
-                        }))
-                      }
-                      className="w-full rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-xs"
-                    >
-                      <option value={-1}>无独立支出列</option>
-                      {headers.map((h, i) => (
-                        <option key={i} value={i}>
-                          {h || `列 ${i + 1}`}
-                        </option>
-                      ))}
-                    </select>
+                  <div className="text-sm font-bold text-slate-900">
+                    {summary.selectedCount} {t('txUnit')}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-2">
+                  <div className="text-[10px] text-emerald-700">
+                    {t('summaryAutoMatched')}
+                  </div>
+                  <div className="text-sm font-bold text-emerald-700">
+                    {summary.autoMatched} {t('txUnit')}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-sky-200 bg-sky-50 p-2">
+                  <div className="text-[10px] text-sky-700">
+                    {t('summaryIncome')}
+                  </div>
+                  <div className="text-sm font-bold text-sky-700">
+                    {summary.incomeCount} {t('txUnit')}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-slate-100 p-2">
+                  <div className="text-[10px] text-slate-600">
+                    {t('statusTransfer')}
+                  </div>
+                  <div className="text-sm font-bold text-slate-700">
+                    {summary.transferCount} {t('txUnit')}
                   </div>
                 </div>
               </div>
 
-              {/* 统计摘要 */}
-              <div className="grid grid-cols-3 gap-2 text-center">
-                <div className="rounded-2xl border border-slate-200 bg-white p-2.5">
-                  <div className="text-[11px] text-slate-500">拟导入流水</div>
-                  <div className="text-base font-bold text-slate-900">
-                    {summary.selectedCount} 笔
-                  </div>
-                </div>
-                <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-2.5">
-                  <div className="text-[11px] text-emerald-700">自动匹配小票</div>
-                  <div className="text-base font-bold text-emerald-700">
-                    {summary.autoMatched} 笔 ✓
-                  </div>
-                </div>
-                <div className="rounded-2xl border border-slate-200 bg-slate-100 p-2.5">
-                  <div className="text-[11px] text-slate-600">内部转账排除</div>
-                  <div className="text-base font-bold text-slate-700">
-                    {summary.transferCount} 笔
-                  </div>
-                </div>
-              </div>
-
-              {/* 预览行与手动勾选/内部转账切换 */}
+              {/* 预览行 */}
               {previewRows.length === 0 ? (
                 <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-center text-xs text-amber-800">
-                  未解析出有效支出记录，请检查上方「列映射」或「负数为支出」选项。
+                  {t('importNoValidRows')}
                 </div>
               ) : (
                 <div className="space-y-2.5">
@@ -423,6 +717,10 @@ export function CsvImportModal({ isOpen, onClose }) {
                     const matchedObj = row.candidates.find(
                       (c) => c.receipt.id === row.matchedReceiptId
                     )
+                    const catChoices =
+                      row.tx_type === 'income'
+                        ? activeIncomeCategories
+                        : activeExpenseCategories
 
                     return (
                       <div
@@ -430,12 +728,12 @@ export function CsvImportModal({ isOpen, onClose }) {
                         className={`rounded-2xl border p-3 transition ${
                           !row.selected
                             ? 'border-slate-200 bg-slate-50 opacity-60'
-                            : row.is_internal_transfer
+                            : row.tx_type === 'transfer'
                             ? 'border-slate-200 bg-slate-100/80'
+                            : row.tx_type === 'income'
+                            ? 'border-sky-200 bg-sky-50/40'
                             : row.matchedReceiptId
                             ? 'border-emerald-200 bg-emerald-50/40'
-                            : row.candidates.length > 1
-                            ? 'border-amber-200 bg-amber-50/50'
                             : 'border-slate-200 bg-white'
                         }`}
                       >
@@ -452,11 +750,12 @@ export function CsvImportModal({ isOpen, onClose }) {
                               className="mt-1 h-4 w-4 rounded border-slate-300 text-emerald-600"
                             />
                             <div className="min-w-0 flex-1">
+                              {/* Bank statement description stays in original English */}
                               <div className="truncate text-sm font-semibold text-slate-900">
                                 {row.merchant}
                               </div>
                               <div className="mt-0.5 text-[11px] text-slate-500">
-                                入账日期：{row.post_date}
+                                {t('dateLabel')} {row.post_date}
                               </div>
                             </div>
                           </label>
@@ -464,44 +763,89 @@ export function CsvImportModal({ isOpen, onClose }) {
                           <div className="text-right">
                             <div
                               className={`text-sm font-bold ${
-                                row.is_internal_transfer
+                                row.tx_type === 'transfer'
                                   ? 'text-slate-400 line-through'
+                                  : row.tx_type === 'income'
+                                  ? 'text-sky-700'
                                   : 'text-slate-900'
                               }`}
                             >
+                              {row.tx_type === 'income' ? '+' : ''}
                               {formatMoney(row.amount)}
                             </div>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                updateRowOverride(row.rowIndex, {
-                                  is_internal_transfer:
-                                    !row.is_internal_transfer,
-                                  matchedReceiptIdOverride: !row.is_internal_transfer
-                                    ? ''
-                                    : undefined,
-                                })
-                              }
-                              className={`mt-1 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition ${
-                                row.is_internal_transfer
-                                  ? 'border-slate-400 bg-slate-700 text-white'
-                                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
-                              }`}
-                            >
-                              <ArrowLeftRight className="h-2.5 w-2.5" />
-                              {row.is_internal_transfer
-                                ? '内部转账 ✓'
-                                : '标为内部转账'}
-                            </button>
                           </div>
                         </div>
 
-                        {/* 对账状态 / 多笔疑似手动勾选 */}
-                        {row.selected && !row.is_internal_transfer && (
-                          <div className="mt-2.5 border-t border-slate-200/70 pt-2 text-xs">
+                        {/* 类型切换与分类选择 */}
+                        {row.selected && (
+                          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/70 pt-2">
+                            <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-[11px]">
+                              {[
+                                { id: 'expense', label: t('typeExpense') },
+                                { id: 'income', label: t('typeIncome') },
+                                { id: 'transfer', label: t('statusTransfer') },
+                              ].map((tOpt) => (
+                                <button
+                                  key={tOpt.id}
+                                  type="button"
+                                  onClick={() =>
+                                    updateRowOverride(row.rowIndex, {
+                                      tx_type: tOpt.id,
+                                      category:
+                                        tOpt.id === 'transfer'
+                                          ? '内部转账'
+                                          : tOpt.id === 'income'
+                                          ? activeIncomeCategories[0] ||
+                                            '其他收入'
+                                          : activeExpenseCategories[0] ||
+                                            '其他',
+                                      matchedReceiptIdOverride:
+                                        tOpt.id !== 'expense' ? '' : undefined,
+                                    })
+                                  }
+                                  className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                                    row.tx_type === tOpt.id
+                                      ? 'bg-white text-slate-900 shadow-sm'
+                                      : 'text-slate-500'
+                                  }`}
+                                >
+                                  {tOpt.label}
+                                </button>
+                              ))}
+                            </div>
+
+                            {row.tx_type !== 'transfer' && (
+                              <select
+                                value={row.category}
+                                onChange={(e) =>
+                                  updateRowOverride(row.rowIndex, {
+                                    category: e.target.value,
+                                  })
+                                }
+                                className="rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700"
+                              >
+                                {!catChoices.includes(row.category) &&
+                                  row.category && (
+                                    <option value={row.category}>
+                                      {translateCategoryName(row.category, lang)}
+                                    </option>
+                                  )}
+                                {catChoices.map((c) => (
+                                  <option key={c} value={c}>
+                                    {translateCategoryName(c, lang)}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+                        )}
+
+                        {/* 支出行自动对账结果 */}
+                        {row.selected && row.tx_type === 'expense' && (
+                          <div className="mt-2 text-xs">
                             {row.candidates.length === 0 && (
                               <span className="text-[11px] text-slate-500">
-                                未匹配到待对账小票（导入后记为「缺小票」）
+                                {t('noReceiptMatchHint')}
                               </span>
                             )}
 
@@ -510,31 +854,30 @@ export function CsvImportModal({ isOpen, onClose }) {
                                 <span className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-700">
                                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                                   {matchedObj
-                                    ? `自动绑定小票：${matchedObj.receipt.store_name} (${matchedObj.receipt.receipt_date} · 差${matchedObj.dayDiff}天)`
-                                    : '已取消绑定'}
+                                    ? `${t('autoMatchedReceiptPrefix')}: ${matchedObj.receipt.store_name} (${matchedObj.receipt.receipt_date} · ±${matchedObj.dayDiff}d)`
+                                    : t('unlinkedOption')}
                                 </span>
                                 <button
                                   type="button"
                                   onClick={() =>
                                     updateRowOverride(row.rowIndex, {
                                       matchedReceiptIdOverride:
-                                        row.matchedReceiptId
-                                          ? ''
-                                          : row.candidates[0].receipt.id,
+                                        row.matchedReceiptId ? '' : undefined,
                                     })
                                   }
-                                  className="text-[11px] font-medium text-slate-500 underline"
+                                  className="text-[11px] text-slate-500 underline"
                                 >
-                                  {row.matchedReceiptId ? '解除' : '绑定'}
+                                  {row.matchedReceiptId
+                                    ? t('btnUnlink')
+                                    : t('reMatchBtn')}
                                 </button>
                               </div>
                             )}
 
                             {row.candidates.length > 1 && (
-                              <div className="space-y-1.5">
-                                <div className="flex items-center gap-1 text-[11px] font-bold text-amber-800">
-                                  <AlertTriangle className="h-3.5 w-3.5" />
-                                  发现 {row.candidates.length} 张同金额小票，请手动选择关联：
+                              <div className="space-y-1">
+                                <div className="text-[11px] font-semibold text-amber-800">
+                                  {t('multipleReceiptCandidates')}
                                 </div>
                                 <select
                                   value={row.matchedReceiptId}
@@ -543,15 +886,14 @@ export function CsvImportModal({ isOpen, onClose }) {
                                       matchedReceiptIdOverride: e.target.value,
                                     })
                                   }
-                                  className="w-full rounded-xl border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                                  className="w-full rounded-xl border border-amber-300 bg-white px-2.5 py-1.5 text-xs"
                                 >
-                                  <option value="">暂不关联（留待手工处理）</option>
-                                  {row.candidates.map(({ receipt, dayDiff }) => (
-                                    <option key={receipt.id} value={receipt.id}>
-                                      {receipt.store_name} · 小票日{' '}
-                                      {receipt.receipt_date}（差 {dayDiff} 天 ·{' '}
-                                      {memberMap.get(receipt.user_id) || '成员'}
-                                      ）
+                                  <option value="">{t('unlinkedOption')}</option>
+                                  {row.candidates.map((c) => (
+                                    <option key={c.receipt.id} value={c.receipt.id}>
+                                      {c.receipt.store_name} —{' '}
+                                      {formatMoney(c.receipt.total_amount)} (
+                                      {c.receipt.receipt_date})
                                     </option>
                                   ))}
                                 </select>
@@ -568,27 +910,33 @@ export function CsvImportModal({ isOpen, onClose }) {
           )}
         </div>
 
-        {/* 底部 */}
-        {rawMatrix.length > 0 && (
-          <div className="flex items-center justify-between gap-3 border-t border-slate-100 bg-white px-5 py-3.5 safe-bottom">
-            <div className="text-xs text-slate-500">
-              净增消费：
-              <span className="font-bold text-slate-900">
-                {formatMoney(summary.spendTotal)}
-              </span>
-            </div>
+        {/* 底部按钮 */}
+        <div className="flex items-center justify-between gap-2 border-t border-slate-100 bg-slate-50 px-5 py-3.5">
+          <button
+            type="button"
+            onClick={() => {
+              resetAll()
+              onClose()
+            }}
+            className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+          >
+            {t('cancel')}
+          </button>
+
+          {hasPreview && (
             <button
               type="button"
               disabled={importing || summary.selectedCount === 0}
               onClick={handleConfirmImport}
-              className="rounded-2xl bg-blue-600 px-6 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-blue-700 disabled:opacity-50"
             >
+              {importing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               {importing
-                ? '正在导入对账...'
-                : `确认导入 ${summary.selectedCount} 笔`}
+                ? t('importingBtn')
+                : `${t('confirmImportPrefix')} (${summary.selectedCount} ${t('txUnit')})`}
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </div>
   )
