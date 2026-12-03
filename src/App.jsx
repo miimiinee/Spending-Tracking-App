@@ -1,10 +1,13 @@
 import React, { useState } from 'react'
 import {
+  ArrowDownLeft,
   Camera,
   FileSpreadsheet,
+  Globe,
   LayoutDashboard,
   ListChecks,
   Loader2,
+  PiggyBank,
   RefreshCw,
   Settings,
   Wallet,
@@ -14,9 +17,11 @@ import { AuthView } from './components/AuthView'
 import { HouseholdOnboarding } from './components/HouseholdOnboarding'
 import { DashboardView } from './components/DashboardView'
 import { LedgerView } from './components/LedgerView'
+import { CategoriesBudgetsView } from './components/CategoriesBudgetsView'
 import { SettingsView } from './components/SettingsView'
 import { ReceiptScannerModal } from './components/ReceiptScannerModal'
 import { CsvImportModal } from './components/CsvImportModal'
+import { IncomeModal } from './components/IncomeModal'
 import { ToastBanner } from './components/ToastBanner'
 
 function AppShell() {
@@ -29,9 +34,12 @@ function AppShell() {
     household,
     toast,
     refreshData,
+    lang,
+    setLang,
+    t,
   } = useLedger()
 
-  const [activeTab, setActiveTab] = useState('dashboard') // 'dashboard' | 'ledger' | 'settings'
+  const [activeTab, setActiveTab] = useState('dashboard') // 'dashboard' | 'ledger' | 'budgets' | 'settings'
   const [ledgerFilters, setLedgerFilters] = useState({
     status: 'all',
     month: 'all',
@@ -40,12 +48,13 @@ function AppShell() {
   })
   const [scannerOpen, setScannerOpen] = useState(false)
   const [csvOpen, setCsvOpen] = useState(false)
+  const [incomeOpen, setIncomeOpen] = useState(false)
 
   if (authLoading) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-slate-50 text-slate-500">
         <Loader2 className="mb-2 h-7 w-7 animate-spin text-emerald-600" />
-        <p className="text-xs font-medium">正在连接家庭账本...</p>
+        <p className="text-xs font-medium">{t('loadingApp')}</p>
       </div>
     )
   }
@@ -78,6 +87,10 @@ function AppShell() {
     setActiveTab('ledger')
   }
 
+  const toggleLanguage = () => {
+    setLang(lang === 'zh' ? 'en' : 'zh')
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 pb-24">
       <ToastBanner toast={toast} />
@@ -94,7 +107,7 @@ function AppShell() {
                 {household.name}
               </h1>
               <p className="text-[11px] text-slate-500">
-                双人共享 · 邀请码{' '}
+                {t('headerShared')}{' '}
                 <span className="font-mono font-bold text-emerald-700">
                   {household.invite_code}
                 </span>
@@ -105,18 +118,35 @@ function AppShell() {
           <div className="flex items-center gap-1.5">
             <button
               type="button"
+              onClick={toggleLanguage}
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              title={lang === 'en' ? 'Switch to Chinese' : '切换为英文'}
+            >
+              <Globe className="h-3.5 w-3.5 text-emerald-600" />
+              <span>{lang === 'zh' ? 'EN' : '中文'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIncomeOpen(true)}
+              className="inline-flex items-center gap-1 rounded-xl border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-semibold text-sky-700 hover:bg-sky-100"
+            >
+              <ArrowDownLeft className="h-3.5 w-3.5" />
+              {t('btnAddIncome')}
+            </button>
+            <button
+              type="button"
               onClick={() => setCsvOpen(true)}
               className="hidden items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 sm:inline-flex"
             >
               <FileSpreadsheet className="h-3.5 w-3.5 text-blue-600" />
-              导入 CSV
+              {t('btnImportStatement')}
             </button>
             <button
               type="button"
               onClick={refreshData}
               disabled={dataLoading}
               className="rounded-xl p-2 text-slate-500 hover:bg-slate-100 disabled:opacity-50"
-              title="刷新同步"
+              title={t('refreshBtn')}
             >
               <RefreshCw
                 className={`h-4 w-4 ${dataLoading ? 'animate-spin' : ''}`}
@@ -130,15 +160,17 @@ function AppShell() {
       <main className="mx-auto max-w-3xl px-4 pt-4">
         {syncError && (
           <div className="mb-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
-            数据同步异常：{syncError}
+            {syncError}
           </div>
         )}
 
         {activeTab === 'dashboard' && (
           <DashboardView
             onOpenScanner={() => setScannerOpen(true)}
+            onOpenIncome={() => setIncomeOpen(true)}
             onOpenCsvImport={() => setCsvOpen(true)}
             onJumpToLedger={handleJumpToLedger}
+            onGoToBudgets={() => setActiveTab('budgets')}
           />
         )}
 
@@ -150,6 +182,8 @@ function AppShell() {
             initialMemberFilter={ledgerFilters.member}
           />
         )}
+
+        {activeTab === 'budgets' && <CategoriesBudgetsView />}
 
         {activeTab === 'settings' && <SettingsView />}
       </main>
@@ -165,7 +199,7 @@ function AppShell() {
             }`}
           >
             <LayoutDashboard className="h-5 w-5" />
-            <span>看板</span>
+            <span>{t('navDashboard')}</span>
           </button>
 
           <button
@@ -176,7 +210,7 @@ function AppShell() {
             }`}
           >
             <ListChecks className="h-5 w-5" />
-            <span>明细</span>
+            <span>{t('navLedger')}</span>
           </button>
 
           {/* 居中突出“拍小票”主按钮 */}
@@ -185,7 +219,7 @@ function AppShell() {
               type="button"
               onClick={() => setScannerOpen(true)}
               className="-mt-5 flex h-[54px] w-[54px] flex-col items-center justify-center rounded-2xl bg-emerald-600 text-white shadow-lg ring-4 ring-white transition hover:bg-emerald-700 active:scale-95"
-              aria-label="拍小票记账"
+              aria-label={t('btnScanReceipt')}
             >
               <Camera className="h-6 w-6" />
             </button>
@@ -193,11 +227,13 @@ function AppShell() {
 
           <button
             type="button"
-            onClick={() => setCsvOpen(true)}
-            className="flex flex-col items-center gap-0.5 py-1.5 text-[11px] font-semibold text-slate-400 hover:text-blue-600"
+            onClick={() => setActiveTab('budgets')}
+            className={`flex flex-col items-center gap-0.5 py-1.5 text-[11px] font-semibold ${
+              activeTab === 'budgets' ? 'text-emerald-600' : 'text-slate-400'
+            }`}
           >
-            <FileSpreadsheet className="h-5 w-5" />
-            <span>导流水</span>
+            <PiggyBank className="h-5 w-5" />
+            <span>{t('navBudgets')}</span>
           </button>
 
           <button
@@ -208,7 +244,7 @@ function AppShell() {
             }`}
           >
             <Settings className="h-5 w-5" />
-            <span>设置</span>
+            <span>{t('navSettings')}</span>
           </button>
         </div>
       </nav>
@@ -220,6 +256,7 @@ function AppShell() {
         onGoToSettings={() => setActiveTab('settings')}
       />
       <CsvImportModal isOpen={csvOpen} onClose={() => setCsvOpen(false)} />
+      <IncomeModal isOpen={incomeOpen} onClose={() => setIncomeOpen(false)} />
     </div>
   )
 }
