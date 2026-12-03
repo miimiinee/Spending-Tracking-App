@@ -1,3 +1,5 @@
+import { formatMonthDisplay } from './i18n'
+
 export const SUB_CATEGORIES = [
   '生鲜食材',
   '零食饮料',
@@ -111,7 +113,7 @@ export function getCategoryColor(name, categories = []) {
   const found = categories.find((c) => c.name === name)
   if (found?.color) return found.color
   if (SUB_CATEGORY_META[name]?.color) return SUB_CATEGORY_META[name].color
-  // 稳定哈希配色兜底
+  // Stable hash color fallback
   let hash = 0
   for (let i = 0; i < String(name || '').length; i += 1) {
     hash = (hash * 31 + String(name).charCodeAt(i)) >>> 0
@@ -133,10 +135,15 @@ export function getCurrencySymbol() {
   return localStorage.getItem(STORAGE_KEYS.CURRENCY_SYMBOL) || '¥'
 }
 
-export function formatMoney(value, symbol = getCurrencySymbol()) {
+export function formatMoney(
+  value,
+  symbol = getCurrencySymbol(),
+  lang = 'zh'
+) {
   const num = Number(value)
   if (!Number.isFinite(num)) return `${symbol}0.00`
-  const abs = Math.abs(num).toLocaleString('zh-CN', {
+  const locale = lang === 'en' ? 'en-US' : 'zh-CN'
+  const abs = Math.abs(num).toLocaleString(locale, {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })
@@ -158,10 +165,8 @@ export function getCurrentMonthISO() {
   return getTodayISO().slice(0, 7)
 }
 
-export function formatMonthLabel(monthISO) {
-  if (!monthISO || !/^\d{4}-\d{2}$/.test(monthISO)) return monthISO || ''
-  const [y, m] = monthISO.split('-')
-  return `${y}年${Number(m)}月`
+export function formatMonthLabel(monthISO, lang = 'zh') {
+  return formatMonthDisplay(monthISO, lang)
 }
 
 function parseLocalDate(iso) {
@@ -173,7 +178,7 @@ function parseLocalDate(iso) {
 }
 
 /**
- * 计算 周(week) / 月(month) / 年(year) 起止日期与前后切换锚点
+ * Compute start/end dates and prev/next anchors for week / month / year
  */
 export function getPeriodRange(periodType, anchorDateISO) {
   const base = parseLocalDate(anchorDateISO)
@@ -234,21 +239,29 @@ export function getPeriodRange(periodType, anchorDateISO) {
 }
 
 /**
- * 根据预算基准与当前周期换算目标预算额度
+ * Scale a budget row's monthly baseline to week / month / year
  */
 export function getScaledBudgetAmount(budgetRow, periodType) {
   if (!budgetRow) return 0
   const monthly = Number(budgetRow.monthly_amount || 0)
 
   if (periodType === 'week') {
-    if (budgetRow.weekly_amount !== null && budgetRow.weekly_amount !== undefined && budgetRow.weekly_amount !== '') {
+    if (
+      budgetRow.weekly_amount !== null &&
+      budgetRow.weekly_amount !== undefined &&
+      budgetRow.weekly_amount !== ''
+    ) {
       return Number(Number(budgetRow.weekly_amount).toFixed(2))
     }
     return Number(((monthly * 12) / 52).toFixed(2))
   }
 
   if (periodType === 'year') {
-    if (budgetRow.yearly_amount !== null && budgetRow.yearly_amount !== undefined && budgetRow.yearly_amount !== '') {
+    if (
+      budgetRow.yearly_amount !== null &&
+      budgetRow.yearly_amount !== undefined &&
+      budgetRow.yearly_amount !== ''
+    ) {
       return Number(Number(budgetRow.yearly_amount).toFixed(2))
     }
     return Number((monthly * 12).toFixed(2))
