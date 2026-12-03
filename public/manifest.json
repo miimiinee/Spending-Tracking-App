@@ -1,0 +1,18 @@
+{
+  "name": "双人智账 · 家庭智能记账",
+  "short_name": "双人智账",
+  "description": "支持双人共享、AI小票识别与银行流水双向对账的家庭智能记账应用",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#059669",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
