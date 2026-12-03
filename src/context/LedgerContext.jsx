@@ -7,11 +7,13 @@ import React, {
   useRef,
   useState,
 } from 'react'
-import {
-  getSupabaseClient,
-  getSupabaseConfig,
-} from '../lib/supabase'
+import { getSupabaseClient, getSupabaseConfig } from '../lib/supabase'
 import { buildUnifiedLedger } from '../lib/reconciliation'
+import { TRANSLATIONS } from '../lib/i18n'
+import {
+  DEFAULT_EXPENSE_CATEGORIES,
+  DEFAULT_INCOME_CATEGORIES,
+} from '../lib/constants'
 
 const LedgerContext = createContext(null)
 
@@ -29,8 +31,11 @@ export function LedgerProvider({ children }) {
   const [receipts, setReceipts] = useState([])
   const [receiptItems, setReceiptItems] = useState([])
   const [transactions, setTransactions] = useState([])
+  const [categories, setCategories] = useState([])
+  const [budgets, setBudgets] = useState([])
   const [syncError, setSyncError] = useState('')
   const [toast, setToast] = useState(null)
+  const [lang, setLangState] = useState('zh')
 
   const refreshTimerRef = useRef(null)
 
@@ -43,6 +48,42 @@ export function LedgerProvider({ children }) {
     const t = setTimeout(() => setToast(null), 3600)
     return () => clearTimeout(t)
   }, [toast])
+
+  useEffect(() => {
+    if (
+      profile?.preferred_language === 'en' ||
+      profile?.preferred_language === 'zh'
+    ) {
+      setLangState(profile.preferred_language)
+    }
+  }, [profile?.preferred_language])
+
+  const setLang = useCallback(
+    async (nextLang) => {
+      const normalized = nextLang === 'en' ? 'en' : 'zh'
+      setLangState(normalized)
+      if (supabase && session?.user) {
+        const { error } = await supabase
+          .from('profiles')
+          .update({ preferred_language: normalized })
+          .eq('id', session.user.id)
+        if (!error) {
+          setProfile((prev) =>
+            prev ? { ...prev, preferred_language: normalized } : prev
+          )
+        }
+      }
+    },
+    [supabase, session?.user]
+  )
+
+  const t = useCallback(
+    (key) => {
+      const dict = TRANSLATIONS[lang] || TRANSLATIONS.zh
+      return dict[key] ?? TRANSLATIONS.zh[key] ?? key
+    },
+    [lang]
+  )
 
   const reloadSupabaseConfig = useCallback(() => {
     setConfigVersion((v) => v + 1)
@@ -57,13 +98,14 @@ export function LedgerProvider({ children }) {
         setReceipts([])
         setReceiptItems([])
         setTransactions([])
+        setCategories([])
+        setBudgets([])
         return
       }
 
       setDataLoading(true)
       setSyncError('')
       try {
-        // 确保当前用户存在 profile
         let { data: prof, error: profErr } = await supabase
           .from('profiles')
           .select('*')
@@ -94,33 +136,61 @@ export function LedgerProvider({ children }) {
           setReceipts([])
           setReceiptItems([])
           setTransactions([])
+          setCategories([])
+          setBudgets([])
           return
         }
 
         const hid = prof.household_id
-        const [hhRes, memRes, rcpRes, txRes] = await Promise.all([
-          supabase.from('households').select('*').eq('id', hid).single(),
-          supabase
-            .from('profiles')
-            .select('*')
-            .eq('household_id', hid)
-            .order('created_at', { ascending: true }),
-          supabase
-            .from('receipts')
-            .select('*')
-            .eq('household_id', hid)
-            .order('receipt_date', { ascending: false }),
-          supabase
-            .from('transactions')
-            .select('*')
-            .eq('household_id', hid)
-            .order('post_date', { ascending: false }),
-        ])
+        const [hhRes, memRes, rcpRes, txRes, catRes, budRes] =
+          await Promise.all([
+            supabase.from('households').select('*').eq('id', hid).single(),
+            supabase
+              .from('profiles')
+              .select('*')
+              .eq('household_id', hid)
+              .order('created_at', { ascending: true }),
+            supabase
+              .from('receipts')
+              .select('*')
+              .eq('household_id', hid)
+              .order('receipt_date', { ascending: false }),
+            supabase
+              .from('transactions')
+              .select('*')
+              .eq('household_id', hid)
+              .order('post_date', { ascending: false }),
+            supabase
+              .from('categories')
+              .select('*')
+              .eq('household_id', hid)
+              .order('sort_order', { ascending: true })
+              .order('created_at', { ascending: true }),
+            supabase.from('budgets').select('*').eq('household_id', hid),
+          ])
 
         if (hhRes.error) throw hhRes.error
         if (memRes.error) throw memRes.error
         if (rcpRes.error) throw rcpRes.error
         if (txRes.error) throw txRes.error
+
+        let loadedCategories = catRes.error ? [] : catRes.data || []
+        const loadedBudgets = budRes.error ? [] : budRes.data || []
+
+        if (!catRes.error && loadedCategories.length === 0) {
+          const { error: seedErr } = await supabase.rpc(
+            'seed_default_categories',
+            { p_household_id: hid }
+          )
+          if (!seedErr) {
+            const { data: reseeded } = await supabase
+              .from('categories')
+              .select('*')
+              .eq('household_id', hid)
+              .order('sort_order', { ascending: true })
+            loadedCategories = reseeded || []
+          }
+        }
 
         const loadedReceipts = rcpRes.data || []
         let loadedItems = []
@@ -139,6 +209,14 @@ export function LedgerProvider({ children }) {
         setReceipts(loadedReceipts)
         setReceiptItems(loadedItems)
         setTransactions(txRes.data || [])
+        setCategories(loadedCategories)
+        setBudgets(loadedBudgets)
+
+        if (catRes.error || budRes.error) {
+          setSyncError(
+            '检测到数据库尚未升级至 v2（缺少 categories / budgets 表），请在 Supabase SQL Editor 执行 supabase/migrations/001_upgrade_v2.sql'
+          )
+        }
       } catch (err) {
         console.error('Failed to load household data:', err)
         setSyncError(err.message || '加载家庭账本数据失败')
@@ -192,7 +270,6 @@ export function LedgerProvider({ children }) {
     }
   }, [supabase, fetchAllHouseholdData])
 
-  // Supabase Realtime 监听同家庭数据变更
   useEffect(() => {
     if (!supabase || !session?.user || !profile?.household_id) return undefined
 
@@ -201,24 +278,59 @@ export function LedgerProvider({ children }) {
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
       refreshTimerRef.current = setTimeout(() => {
         fetchAllHouseholdData(session.user)
-      }, 280)
+      }, 250)
     }
 
     const channel = supabase
       .channel(`household-sync-${hid}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'transactions', filter: `household_id=eq.${hid}` },
+        {
+          event: '*',
+          schema: 'public',
+          table: 'transactions',
+          filter: `household_id=eq.${hid}`,
+        },
         scheduleRefresh
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'receipts', filter: `household_id=eq.${hid}` },
+        {
+          event: '*',
+          schema: 'public',
+          table: 'receipts',
+          filter: `household_id=eq.${hid}`,
+        },
         scheduleRefresh
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'profiles', filter: `household_id=eq.${hid}` },
+        {
+          event: '*',
+          schema: 'public',
+          table: 'profiles',
+          filter: `household_id=eq.${hid}`,
+        },
+        scheduleRefresh
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'categories',
+          filter: `household_id=eq.${hid}`,
+        },
+        scheduleRefresh
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'budgets',
+          filter: `household_id=eq.${hid}`,
+        },
         scheduleRefresh
       )
       .on(
@@ -315,14 +427,102 @@ export function LedgerProvider({ children }) {
     return data
   }
 
-  /**
-   * 保存新小票 + 明细，并按“情况二”关联匹配的银行流水（支持唯一自动匹配或用户手动多选）
-   */
+  const addManualTransaction = async ({
+    post_date,
+    merchant,
+    amount,
+    tx_type = 'income',
+    category,
+    notes = '',
+    tags = [],
+    user_id,
+  }) => {
+    if (!supabase || !session?.user || !profile?.household_id) {
+      throw new Error('请先登录并加入家庭账本')
+    }
+
+    const targetUserId = user_id || session.user.id
+    const parsedAmount = Number(Number(amount).toFixed(2))
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      throw new Error('请输入大于 0 的有效金额')
+    }
+
+    const { data, error } = await supabase
+      .from('transactions')
+      .insert({
+        household_id: profile.household_id,
+        user_id: targetUserId,
+        post_date,
+        merchant:
+          String(merchant || '').trim() ||
+          (tx_type === 'income' ? '收入入账' : '日常支出'),
+        amount: parsedAmount,
+        tx_type,
+        is_internal_transfer: tx_type === 'transfer',
+        category:
+          tx_type === 'transfer'
+            ? '内部转账'
+            : category || (tx_type === 'income' ? '其他收入' : '其他'),
+        notes: String(notes || '').trim(),
+        tags: Array.isArray(tags) ? tags : [],
+      })
+      .select('*')
+      .single()
+
+    if (error) throw error
+    await refreshData()
+    showToast(tx_type === 'income' ? '已记录一笔收入 ✓' : '已保存交易记录')
+    return data
+  }
+
+  const updateTransactionDetails = async (transaction, patch) => {
+    if (!supabase || !transaction) return
+
+    const nextTxType =
+      patch.tx_type ||
+      (transaction.is_internal_transfer
+        ? 'transfer'
+        : transaction.tx_type || 'expense')
+
+    if (nextTxType !== 'expense' && transaction.receipt_id) {
+      const { error: unlinkErr } = await supabase.rpc(
+        'unlink_receipt_and_transaction',
+        {
+          p_receipt_id: transaction.receipt_id,
+          p_transaction_id: transaction.id,
+        }
+      )
+      if (unlinkErr) throw unlinkErr
+    }
+
+    const updatePayload = {
+      ...patch,
+      tx_type: nextTxType,
+      is_internal_transfer: nextTxType === 'transfer',
+    }
+    if (nextTxType === 'transfer') {
+      updatePayload.category = '内部转账'
+      updatePayload.reconciliation_status = null
+    } else if (nextTxType === 'income') {
+      updatePayload.reconciliation_status = null
+    }
+
+    const { error } = await supabase
+      .from('transactions')
+      .update(updatePayload)
+      .eq('id', transaction.id)
+
+    if (error) throw error
+    await refreshData()
+    showToast('交易标记已更新')
+  }
+
   const saveReceiptWithMatch = async ({
     store_name,
     receipt_date,
     total_amount,
     raw_text,
+    notes = '',
     items,
     matchedTransactionId = null,
   }) => {
@@ -339,6 +539,7 @@ export function LedgerProvider({ children }) {
         receipt_date,
         total_amount: Number(Number(total_amount).toFixed(2)),
         raw_text: raw_text || '',
+        notes: notes || '',
         is_reconciled: false,
         matched_transaction_id: null,
       })
@@ -351,9 +552,10 @@ export function LedgerProvider({ children }) {
       const payload = items.map((it) => ({
         receipt_id: createdReceipt.id,
         item_name: String(it.item_name || it.clean_name || '商品').trim(),
-        clean_name: String(it.clean_name || it.item_name || '商品').trim(),
+        clean_name: String(it.clean_name || itemNameFallback(it)).trim(),
         price: Number(Number(it.price || 0).toFixed(2)),
         sub_category: it.sub_category || '其他',
+        notes: String(it.notes || '').trim(),
       }))
       const { error: itemsErr } = await supabase
         .from('receipt_items')
@@ -381,9 +583,47 @@ export function LedgerProvider({ children }) {
     return createdReceipt
   }
 
-  /**
-   * 批量导入银行流水 CSV，并对匹配到的小票执行“情况一”防重绑定
-   */
+  const saveInvoiceBreakdown = async (
+    receipt,
+    { store_name, receipt_date, notes = '', items = [] }
+  ) => {
+    if (!supabase || !receipt) return
+
+    const { error: rcpErr } = await supabase
+      .from('receipts')
+      .update({
+        store_name: String(store_name || receipt.store_name).trim(),
+        receipt_date: receipt_date || receipt.receipt_date,
+        notes: String(notes || '').trim(),
+      })
+      .eq('id', receipt.id)
+    if (rcpErr) throw rcpErr
+
+    const { error: delErr } = await supabase
+      .from('receipt_items')
+      .delete()
+      .eq('receipt_id', receipt.id)
+    if (delErr) throw delErr
+
+    if (items.length > 0) {
+      const payload = items.map((it) => ({
+        receipt_id: receipt.id,
+        item_name: String(it.item_name || it.clean_name || '商品').trim(),
+        clean_name: String(it.clean_name || it.item_name || '商品').trim(),
+        price: Number(Number(it.price || 0).toFixed(2)),
+        sub_category: it.sub_category || '其他',
+        notes: String(it.notes || '').trim(),
+      }))
+      const { error: insErr } = await supabase
+        .from('receipt_items')
+        .insert(payload)
+      if (insErr) throw insErr
+    }
+
+    await refreshData()
+    showToast('发票细分明细已保存，看板统计已实时更新 ✓')
+  }
+
   const importBankTransactions = async (preparedRows) => {
     if (!supabase || !session?.user || !profile?.household_id) {
       throw new Error('请先登录并加入家庭账本')
@@ -391,19 +631,28 @@ export function LedgerProvider({ children }) {
 
     const selectedRows = preparedRows.filter((r) => r.selected)
     if (selectedRows.length === 0) {
-      throw new Error('请至少勾选 1 条需要导入的银行流水')
+      throw new Error('请至少勾选 1 条需要导入的交易记录')
     }
 
-    const insertPayload = selectedRows.map((r) => ({
-      household_id: profile.household_id,
-      user_id: session.user.id,
-      post_date: r.post_date,
-      merchant: r.merchant.trim(),
-      amount: Number(Number(r.amount).toFixed(2)),
-      category: r.is_internal_transfer ? '内部转账' : r.category || '银行消费',
-      is_internal_transfer: Boolean(r.is_internal_transfer),
-      receipt_id: null,
-    }))
+    const insertPayload = selectedRows.map((r) => {
+      const txType =
+        r.tx_type || (r.is_internal_transfer ? 'transfer' : 'expense')
+      return {
+        household_id: profile.household_id,
+        user_id: session.user.id,
+        post_date: r.post_date,
+        merchant: String(r.merchant || '银行交易').trim(),
+        amount: Number(Number(r.amount).toFixed(2)),
+        tx_type: txType,
+        category:
+          txType === 'transfer'
+            ? '内部转账'
+            : r.category || (txType === 'income' ? '其他收入' : '其他'),
+        is_internal_transfer: txType === 'transfer',
+        notes: String(r.notes || '').trim(),
+        receipt_id: null,
+      }
+    })
 
     const { data: insertedTxs, error: txErr } = await supabase
       .from('transactions')
@@ -414,14 +663,23 @@ export function LedgerProvider({ children }) {
 
     let reconciledCount = 0
     let transferCount = 0
+    let incomeCount = 0
 
     for (let i = 0; i < selectedRows.length; i += 1) {
       const sourceRow = selectedRows[i]
       const insertedTx = insertedTxs[i]
       if (!insertedTx) continue
 
-      if (sourceRow.is_internal_transfer) {
+      const txType =
+        sourceRow.tx_type ||
+        (sourceRow.is_internal_transfer ? 'transfer' : 'expense')
+
+      if (txType === 'transfer') {
         transferCount += 1
+        continue
+      }
+      if (txType === 'income') {
+        incomeCount += 1
         continue
       }
 
@@ -440,42 +698,23 @@ export function LedgerProvider({ children }) {
 
     await refreshData()
     showToast(
-      `导入 ${insertedTxs.length} 笔流水：自动对账 ${reconciledCount} 笔，内部转账 ${transferCount} 笔`
+      `导入 ${insertedTxs.length} 笔：对账 ${reconciledCount} 笔 · 收入 ${incomeCount} 笔 · 内部转账 ${transferCount} 笔`
     )
     return {
       importedCount: insertedTxs.length,
       reconciledCount,
+      incomeCount,
       transferCount,
     }
   }
 
   const toggleInternalTransfer = async (transaction) => {
-    if (!supabase) return
-    const nextVal = !transaction.is_internal_transfer
-
-    // 若从消费转为内部转账且已关联小票，先解除关联防止小票被错误核销
-    if (nextVal && transaction.receipt_id) {
-      const { error: unlinkErr } = await supabase.rpc(
-        'unlink_receipt_and_transaction',
-        {
-          p_receipt_id: transaction.receipt_id,
-          p_transaction_id: transaction.id,
-        }
-      )
-      if (unlinkErr) throw unlinkErr
-    }
-
-    const { error } = await supabase
-      .from('transactions')
-      .update({
-        is_internal_transfer: nextVal,
-        category: nextVal ? '内部转账' : '银行消费',
-      })
-      .eq('id', transaction.id)
-    if (error) throw error
-
-    await refreshData()
-    showToast(nextVal ? '已标记为内部转账（不计入支出）' : '已恢复为正常消费')
+    const currentlyTransfer =
+      transaction.is_internal_transfer || transaction.tx_type === 'transfer'
+    await updateTransactionDetails(transaction, {
+      tx_type: currentlyTransfer ? 'expense' : 'transfer',
+      category: currentlyTransfer ? '其他' : '内部转账',
+    })
   }
 
   const linkReceiptAndTransaction = async (receiptId, transactionId) => {
@@ -519,6 +758,155 @@ export function LedgerProvider({ children }) {
     showToast('记录已删除')
   }
 
+  const createCategory = async ({ name, type, color, icon = 'Tag' }) => {
+    if (!supabase || !profile?.household_id) throw new Error('未加入家庭账本')
+    const cleanName = String(name || '').trim()
+    if (!cleanName) throw new Error('分类名称不能为空')
+
+    const sameType = categories.filter((c) => c.type === type)
+    const maxOrder = sameType.reduce(
+      (max, c) => Math.max(max, Number(c.sort_order || 0)),
+      0
+    )
+
+    const { error } = await supabase.from('categories').insert({
+      household_id: profile.household_id,
+      name: cleanName,
+      type,
+      color: color || '#10b981',
+      icon,
+      sort_order: maxOrder + 1,
+      is_active: true,
+    })
+    if (error) throw error
+    await refreshData()
+    showToast(`已新增分类「${cleanName}」`)
+  }
+
+  const updateCategory = async (categoryId, patch) => {
+    if (!supabase) return
+    const existing = categories.find((c) => c.id === categoryId)
+    const { error } = await supabase
+      .from('categories')
+      .update(patch)
+      .eq('id', categoryId)
+    if (error) throw error
+
+    if (existing && patch.name && patch.name.trim() !== existing.name) {
+      const nextName = patch.name.trim()
+      await supabase
+        .from('transactions')
+        .update({ category: nextName })
+        .eq('household_id', profile.household_id)
+        .eq('category', existing.name)
+
+      if (existing.type === 'expense' && receipts.length > 0) {
+        const receiptIds = receipts.map((r) => r.id)
+        await supabase
+          .from('receipt_items')
+          .update({ sub_category: nextName })
+          .in('receipt_id', receiptIds)
+          .eq('sub_category', existing.name)
+      }
+    }
+
+    await refreshData()
+    showToast('分类已更新')
+  }
+
+  const reorderCategory = async (categoryId, direction) => {
+    if (!supabase) return
+    const target = categories.find((c) => c.id === categoryId)
+    if (!target) return
+    const group = categories
+      .filter((c) => c.type === target.type)
+      .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
+
+    const idx = group.findIndex((c) => c.id === categoryId)
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1
+    if (idx < 0 || swapIdx < 0 || swapIdx >= group.length) return
+
+    const a = group[idx]
+    const b = group[swapIdx]
+    const orderA = a.sort_order ?? idx + 1
+    const orderB = b.sort_order ?? swapIdx + 1
+    const finalA = orderA === orderB ? swapIdx + 1 : orderB
+    const finalB = orderA === orderB ? idx + 1 : orderA
+
+    await Promise.all([
+      supabase.from('categories').update({ sort_order: finalA }).eq('id', a.id),
+      supabase.from('categories').update({ sort_order: finalB }).eq('id', b.id),
+    ])
+    await refreshData()
+  }
+
+  const deleteCategory = async (categoryId) => {
+    if (!supabase) return
+    const { error } = await supabase
+      .from('categories')
+      .delete()
+      .eq('id', categoryId)
+    if (error) throw error
+    await refreshData()
+    showToast('分类已删除')
+  }
+
+  const upsertBudget = async ({
+    category_id = null,
+    monthly_amount = 0,
+    weekly_amount = null,
+    yearly_amount = null,
+  }) => {
+    if (!supabase || !profile?.household_id) throw new Error('未加入家庭账本')
+
+    const existing = budgets.find((b) =>
+      category_id ? b.category_id === category_id : !b.category_id
+    )
+
+    const payload = {
+      household_id: profile.household_id,
+      category_id: category_id || null,
+      monthly_amount: Number(Number(monthly_amount || 0).toFixed(2)),
+      weekly_amount:
+        weekly_amount !== null && weekly_amount !== ''
+          ? Number(Number(weekly_amount).toFixed(2))
+          : null,
+      yearly_amount:
+        yearly_amount !== null && yearly_amount !== ''
+          ? Number(Number(yearly_amount).toFixed(2))
+          : null,
+      updated_at: new Date().toISOString(),
+    }
+
+    if (existing) {
+      const { error } = await supabase
+        .from('budgets')
+        .update(payload)
+        .eq('id', existing.id)
+      if (error) throw error
+    } else {
+      const { error } = await supabase.from('budgets').insert(payload)
+      if (error) throw error
+    }
+
+    await refreshData()
+    showToast('预算设置已保存')
+  }
+
+  const activeExpenseCategories = useMemo(() => {
+    const list = categories
+      .filter((c) => c.type === 'expense' && c.is_active !== false)
+      .map((c) => c.name)
+    return list.length > 0 ? list : DEFAULT_EXPENSE_CATEGORIES
+  }, [categories])
+
+  const activeIncomeCategories = useMemo(() => {
+    const list = categories
+      .filter((c) => c.type === 'income' && c.is_active !== false)
+      .map((c) => c.name)
+    return list.length > 0 ? list : DEFAULT_INCOME_CATEGORIES
+  }, [categories])
+
   const unifiedEntries = useMemo(
     () =>
       buildUnifiedLedger({
@@ -545,10 +933,17 @@ export function LedgerProvider({ children }) {
     receipts,
     receiptItems,
     transactions,
+    categories,
+    budgets,
+    activeExpenseCategories,
+    activeIncomeCategories,
     unifiedEntries,
     toast,
     showToast,
     refreshData,
+    lang,
+    setLang,
+    t,
     signIn,
     signUp,
     signOut,
@@ -556,17 +951,29 @@ export function LedgerProvider({ children }) {
     joinHousehold,
     updateDisplayName,
     regenerateInviteCode,
+    addManualTransaction,
+    updateTransactionDetails,
     saveReceiptWithMatch,
+    saveInvoiceBreakdown,
     importBankTransactions,
     toggleInternalTransfer,
     linkReceiptAndTransaction,
     unlinkReceiptAndTransaction,
     deleteLedgerEntry,
+    createCategory,
+    updateCategory,
+    reorderCategory,
+    deleteCategory,
+    upsertBudget,
   }
 
   return (
     <LedgerContext.Provider value={value}>{children}</LedgerContext.Provider>
   )
+}
+
+function itemNameFallback(it) {
+  return it.item_name || '商品'
 }
 
 export function useLedger() {
